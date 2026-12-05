@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Run tests
+        run: go test -v ./...
+
+      - name: Build Linux binaries
+        run: make build-all
+
+      - name: Check the version
+        run: test "$(bin/ocijet-linux-amd64 version)" = "ocijet ${GITHUB_REF_NAME} (linux/amd64)"
+
+      - name: Package binaries and generate checksums
+        run: |
+          release_dir="$RUNNER_TEMP/ocijet-release"
+          staging_dir=$(mktemp -d)
+          trap 'rm -rf "$staging_dir"' EXIT
+          mkdir -p "$release_dir"
+
+          for platform in linux-amd64 linux-arm64; do
+            install -m 0755 "bin/ocijet-${platform}" "$staging_dir/ocijet"
+            tar -czf "$release_dir/ocijet-${GITHUB_REF_NAME}-${platform}.tar.gz" -C "$staging_dir" ocijet
+          done
+
+          cd "$release_dir"
+          sha256sum -- *.tar.gz > SHA256SUMS.txt
+
+      - name: Upload to a draft release
+        working-directory: ${{ runner.temp }}/ocijet-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -- *.tar.gz SHA256SUMS.txt
+          if is_draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$is_draft" == true ]]; then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$@"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes "$@"
+          fi

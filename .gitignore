@@ -1,0 +1,5 @@
+/ocijet
+/bin/
+*.tar
+*.tar.gz
+.DS_Store

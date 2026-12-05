@@ -1,0 +1,36 @@
+[tools]
+go = "1.24"
+
+[tasks.test]
+description = "Run all unit tests"
+run = "go test -v ./..."
+
+[tasks.build]
+description = "Build ocijet for the current Linux architecture"
+run = "CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ocijet ./cmd/ocijet"
+
+[tasks.build-amd64]
+description = "Cross-compile static binary for Linux x86_64 (amd64)"
+run = """
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o bin/ocijet-linux-amd64 ./cmd/ocijet
+"""
+
+[tasks.build-arm64]
+description = "Cross-compile static binary for Linux ARM64"
+run = """
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o bin/ocijet-linux-arm64 ./cmd/ocijet
+"""
+
+[tasks.build-all]
+description = "Build static binaries for Linux amd64 and arm64"
+run = """
+mkdir -p bin
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o bin/ocijet-linux-amd64 ./cmd/ocijet
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o bin/ocijet-linux-arm64 ./cmd/ocijet
+"""
+
+[tasks.clean]
+description = "Remove build artifacts"
+run = "rm -rf bin ocijet"
