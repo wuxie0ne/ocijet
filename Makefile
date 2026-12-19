@@ -29,8 +29,7 @@ build-arm64:
 
 build-all: build-amd64 build-arm64
 
-# Only the executable goes into a release. Normalize owner, mode and time
-# so local usernames and build timestamps never become archive metadata.
+# Ship the executable and its license with normalized owner, modes and time.
 package: build-all
 	@set -eu; \
 	version=$$($(GO) run $(PKG) version | cut -d' ' -f2); \
@@ -38,8 +37,8 @@ package: build-all
 	mkdir -p $(BIN_DIR)/release; \
 	cd $(BIN_DIR); \
 	for arch in amd64 arm64; do \
-		tar --owner=0 --group=0 --numeric-owner --mtime=@0 --mode=0755 \
-			--transform='s/^.*/ocijet/' -czf "release/ocijet-$$version-linux-$$arch.tar.gz" "ocijet-linux-$$arch"; \
+		tar --owner=0 --group=0 --numeric-owner --mtime=@0 --mode='u=rwX,go=rX' \
+			--transform='s/^ocijet-linux-.*$$/ocijet/' -czf "release/ocijet-$$version-linux-$$arch.tar.gz" "ocijet-linux-$$arch" -C .. LICENSE; \
 	done; \
 	cd release; \
 	sha256sum "ocijet-$$version-linux-amd64.tar.gz" "ocijet-$$version-linux-arm64.tar.gz" > SHA256SUMS.txt; \

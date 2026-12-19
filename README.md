@@ -2,7 +2,7 @@
 
 **在 Linux 上并发拉取容器镜像，直接导入 Docker、Podman，或打包带走。**
 
-[下载二进制](https://github.com/wuxie0ne/ocijet/releases) · [使用指南](docs/usage.md) · [配置与隐私](docs/configuration.md) · [更新记录](CHANGELOG.md) · [参与开发](CONTRIBUTING.md)
+[下载二进制](https://github.com/wuxie0ne/ocijet/releases) · [使用指南](docs/usage.md) · [配置与隐私](docs/configuration.md) · [更新记录](CHANGELOG.md) · [参与开发](CONTRIBUTING.md) · [MIT 许可证](LICENSE)
 
 ocijet 是一个独立的 Go 命令行工具，无需修改 Docker 配置。它能从多个镜像源并行下载，复用本机已有的层。大文件传输中断后，重新执行同一条命令即可续传。
 
