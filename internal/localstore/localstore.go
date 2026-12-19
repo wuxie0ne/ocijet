@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"ocijet/internal/digest"
 )
 
 // ImageRef points to a local Docker/Podman image containing a needed layer.
@@ -165,6 +167,14 @@ func ExtractLayersFromTarStream(r io.Reader, wanted []WantedLayer, outDir string
 	wantByDigest := make(map[string]WantedLayer, len(wanted))
 	wantByDiffID := make(map[string]WantedLayer, len(wanted))
 	for _, w := range wanted {
+		if _, err := digest.Hex(w.Digest); err != nil {
+			return nil, err
+		}
+		if w.DiffID != "" {
+			if _, err := digest.Hex(w.DiffID); err != nil {
+				return nil, err
+			}
+		}
 		if w.Digest != "" {
 			wantByDigest[strings.ToLower(w.Digest)] = w
 		}
@@ -184,7 +194,7 @@ func ExtractLayersFromTarStream(r io.Reader, wanted []WantedLayer, outDir string
 		if err != nil {
 			return found, err
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		if hdr.Size <= 0 {
@@ -196,27 +206,22 @@ func ExtractLayersFromTarStream(r io.Reader, wanted []WantedLayer, outDir string
 			continue
 		}
 
-		// Fast path 1: OCI layout `blobs/sha256/<hex>` matching wanted compressed Digest or DiffID directly
-		if strings.HasPrefix(name, "blobs/sha256/") {
-			hexPart := strings.ToLower(strings.TrimPrefix(name, "blobs/sha256/"))
-			cand := "sha256:" + hexPart
-			if wl, ok := wantByDigest[cand]; ok {
-				if _, already := found[wl.Digest]; !already {
-					dst := filepath.Join(outDir, fmt.Sprintf("%s.reuse", hexPart))
-					if err := writeReaderToFile(dst, tr); err == nil {
-						found[wl.Digest] = dst
-						continue
-					}
-				}
+		// A matching OCI filename is a hint only. Verify the bytes as
+		// they are copied and never reinterpret a consumed entry.
+		if hexPart, ok := strings.CutPrefix(name, "blobs/sha256/"); ok {
+			cand := "sha256:" + strings.ToLower(hexPart)
+			wl, wanted := wantByDigest[cand]
+			if !wanted {
+				wl, wanted = wantByDiffID[cand]
 			}
-			if wl, ok := wantByDiffID[cand]; ok {
+			if wanted {
 				if _, already := found[wl.Digest]; !already {
-					dst := filepath.Join(outDir, fmt.Sprintf("%s.reuse", strings.TrimPrefix(wl.Digest, "sha256:")))
-					if err := writeReaderToFile(dst, tr); err == nil {
+					dst := filepath.Join(outDir, strings.TrimPrefix(wl.Digest, "sha256:")+".reuse")
+					if err := writeReaderToFile(dst, tr, cand); err == nil {
 						found[wl.Digest] = dst
-						continue
 					}
 				}
+				continue
 			}
 		}
 
@@ -249,16 +254,21 @@ func ExtractLayersFromTarStream(r io.Reader, wanted []WantedLayer, outDir string
 	return found, nil
 }
 
-func writeReaderToFile(dst string, r io.Reader) error {
+func writeReaderToFile(dst string, r io.Reader, want string) error {
 	f, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(f, r)
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), r)
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(dst)
 		return copyErr
+	}
+	if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != want {
+		_ = os.Remove(dst)
+		return fmt.Errorf("local layer digest mismatch")
 	}
 	if closeErr != nil {
 		_ = os.Remove(dst)
@@ -268,7 +278,7 @@ func writeReaderToFile(dst string, r io.Reader) error {
 }
 
 // copyAndComputeDiffID saves r to dst and returns the SHA256 ("sha256:<hex>") of its uncompressed content.
-func copyAndComputeDiffID(dst string, r io.Reader) (string, error) {
+func copyAndComputeDiffID(dst string, r io.Reader) (id string, err error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	magic, err := br.Peek(2)
 	if err != nil && err != io.EOF {
@@ -279,7 +289,12 @@ func copyAndComputeDiffID(dst string, r io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); err == nil && closeErr != nil {
+			err = closeErr
+			id = ""
+		}
+	}()
 
 	// Check gzip magic bytes (0x1f 0x8b)
 	if len(magic) == 2 && bytes.Equal(magic, []byte{0x1f, 0x8b}) {

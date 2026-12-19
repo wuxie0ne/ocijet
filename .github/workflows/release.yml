@@ -27,31 +27,16 @@ jobs:
           cache: false
 
       - name: Run tests
-        run: go test -v ./...
+        run: make check
 
-      - name: Build Linux binaries
-        run: make build-all
+      - name: Build and package Linux binaries
+        run: make package
 
       - name: Check the version
         run: test "$(bin/ocijet-linux-amd64 version)" = "ocijet ${GITHUB_REF_NAME} (linux/amd64)"
 
-      - name: Package binaries and generate checksums
-        run: |
-          release_dir="$RUNNER_TEMP/ocijet-release"
-          staging_dir=$(mktemp -d)
-          trap 'rm -rf "$staging_dir"' EXIT
-          mkdir -p "$release_dir"
-
-          for platform in linux-amd64 linux-arm64; do
-            install -m 0755 "bin/ocijet-${platform}" "$staging_dir/ocijet"
-            tar -czf "$release_dir/ocijet-${GITHUB_REF_NAME}-${platform}.tar.gz" -C "$staging_dir" ocijet
-          done
-
-          cd "$release_dir"
-          sha256sum -- *.tar.gz > SHA256SUMS.txt
-
       - name: Upload to a draft release
-        working-directory: ${{ runner.temp }}/ocijet-release
+        working-directory: bin/release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

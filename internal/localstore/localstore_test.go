@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -68,5 +69,24 @@ func TestExtractLayersFromTarStreamLegacyAndGzip(t *testing.T) {
 	b2, err := os.ReadFile(got[digest2])
 	if err != nil || !bytes.Equal(b2, gzBuf.Bytes()) {
 		t.Fatalf("layer2 content mismatch: err=%v", err)
+	}
+}
+
+func TestRejectMislabelledLocalBlob(t *testing.T) {
+	expected := "sha256:" + strings.Repeat("1", 64)
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	if err := w.WriteHeader(&tar.Header{Name: "blobs/sha256/" + expected[7:], Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ExtractLayersFromTarStream(&buf, []WantedLayer{{Digest: expected, DiffID: expected}}, t.TempDir())
+	if err != nil || len(got) != 0 {
+		t.Fatalf("invalid local layer accepted: %v %v", got, err)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"ocijet/internal/registry"
 )
 
 // LayerFile represents a downloaded, verified OCI layer blob on disk.
@@ -22,59 +24,53 @@ type dockerManifestEntry struct {
 	Layers   []string `json:"Layers"`
 }
 
-// WriteDockerTar streams a standard `docker load` / `podman load` compatible tar archive to w
-// without creating an intermediate tar file on disk.
-func WriteDockerTar(w io.Writer, repoTag, configDigest string, configBytes []byte, layers []LayerFile) error {
+// Image keeps the original layer order even when downloads finish out of order.
+type Image struct {
+	RepoTag  string
+	Manifest *registry.ImageManifest
+	Platform registry.Platform
+	Config   []byte
+	Layers   []LayerFile
+}
+
+// WriteDockerTar writes one manifest entry per image. Shared blobs are
+// emitted once even when several tags or repositories reference them.
+func WriteDockerTar(w io.Writer, images []Image) error {
 	tw := tar.NewWriter(w)
-	now := time.Now()
-
-	configHex := strings.TrimPrefix(configDigest, "sha256:")
-	configName := configHex + ".json"
-
-	// 1. Write image config JSON
-	if err := writeBytesEntry(tw, configName, configBytes, now); err != nil {
-		return fmt.Errorf("write config entry: %w", err)
-	}
-
-	// 2. Stream each layer blob directly from disk
-	layerNames := make([]string, 0, len(layers))
 	seen := make(map[string]bool)
-	for _, l := range layers {
-		layerHex := strings.TrimPrefix(l.Digest, "sha256:")
-		entryName := layerHex + ".tar"
-		layerNames = append(layerNames, entryName)
-
-		// Deduplicate identical empty/shared layers in tar archive while preserving order in manifest.json
-		if seen[entryName] {
-			continue
+	now := time.Now()
+	var entries []dockerManifestEntry
+	for _, img := range images {
+		cfg := strings.TrimPrefix(img.Manifest.Config.Digest, "sha256:") + ".json"
+		if !seen[cfg] {
+			if err := writeBytesEntry(tw, cfg, img.Config, now); err != nil {
+				return err
+			}
+			seen[cfg] = true
 		}
-		seen[entryName] = true
-
-		if err := writeFileEntry(tw, entryName, l.Path, now); err != nil {
-			return fmt.Errorf("write layer %s: %w", entryName, err)
+		entry := dockerManifestEntry{Config: cfg, Layers: make([]string, 0, len(img.Layers))}
+		if img.RepoTag != "" {
+			entry.RepoTags = []string{img.RepoTag}
 		}
+		for _, l := range img.Layers {
+			name := strings.TrimPrefix(l.Digest, "sha256:") + ".tar"
+			entry.Layers = append(entry.Layers, name)
+			if !seen[name] {
+				if err := writeFileEntry(tw, name, l.Path, now); err != nil {
+					return fmt.Errorf("write layer %s: %w", name, err)
+				}
+				seen[name] = true
+			}
+		}
+		entries = append(entries, entry)
 	}
-
-	// 3. Write manifest.json
-	var repoTags []string
-	if repoTag != "" {
-		repoTags = []string{repoTag}
-	}
-	manifest := []dockerManifestEntry{
-		{
-			Config:   configName,
-			RepoTags: repoTags,
-			Layers:   layerNames,
-		},
-	}
-	manifestBytes, err := json.Marshal(manifest)
+	raw, err := json.Marshal(entries)
 	if err != nil {
 		return err
 	}
-	if err := writeBytesEntry(tw, "manifest.json", manifestBytes, now); err != nil {
-		return fmt.Errorf("write manifest.json: %w", err)
+	if err := writeBytesEntry(tw, "manifest.json", raw, now); err != nil {
+		return err
 	}
-
 	return tw.Close()
 }
 
@@ -97,7 +93,7 @@ func writeFileEntry(tw *tar.Writer, name, path string, modTime time.Time) error 
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	fi, err := f.Stat()
 	if err != nil {

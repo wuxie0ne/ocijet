@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -76,6 +77,17 @@ func NewMirrorHTTPClient(mirror config.MirrorConfig, cfRouter *cfroute.Router) *
 
 	return &http.Client{
 		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 || req.URL.User != nil || (via[0].URL.Scheme == "https" && req.URL.Scheme != "https") {
+				return fmt.Errorf("disallowed registry redirect")
+			}
+			// Strip even on subdomains and port changes.
+			if len(via) > 1 || req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme {
+				req.Header.Del("Authorization")
+			}
+			req.Header.Del("Referer")
+			return nil
+		},
 	}
 }
 

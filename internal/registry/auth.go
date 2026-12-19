@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"ocijet/internal/buildinfo"
 )
 
 type tokenEntry struct {
@@ -56,7 +59,7 @@ type bearerChallenge struct {
 func parseBearerChallenge(header string) (bearerChallenge, error) {
 	h := strings.TrimSpace(header)
 	if !strings.HasPrefix(strings.ToLower(h), "bearer ") {
-		return bearerChallenge{}, fmt.Errorf("unsupported auth scheme: %q", header)
+		return bearerChallenge{}, fmt.Errorf("unsupported registry auth scheme (try --auth docker for private images)")
 	}
 	rest := strings.TrimSpace(h[len("bearer "):])
 	var ch bearerChallenge
@@ -105,15 +108,15 @@ func parseBearerChallenge(header string) (bearerChallenge, error) {
 	}
 
 	if ch.realm == "" {
-		return bearerChallenge{}, fmt.Errorf("bearer challenge missing realm: %q", header)
+		return bearerChallenge{}, fmt.Errorf("bearer challenge missing realm")
 	}
 	return ch, nil
 }
 
-func fetchBearerToken(ctx context.Context, client *http.Client, ch bearerChallenge) (string, time.Duration, error) {
+func fetchBearerToken(ctx context.Context, client *http.Client, ch bearerChallenge, auth string) (string, time.Duration, error) {
 	u, err := url.Parse(ch.realm)
-	if err != nil {
-		return "", 0, err
+	if err != nil || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", 0, fmt.Errorf("invalid token service URL")
 	}
 	q := u.Query()
 	if ch.service != "" {
@@ -128,13 +131,16 @@ func fetchBearerToken(ctx context.Context, client *http.Client, ch bearerChallen
 	if err != nil {
 		return "", 0, err
 	}
-	req.Header.Set("User-Agent", "ocijet/0.1")
+	req.Header.Set("User-Agent", buildinfo.UserAgent)
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
 
-	resp, err := client.Do(req)
+	resp, err := doHTTP(client, req)
 	if err != nil {
 		return "", 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
@@ -145,7 +151,7 @@ func fetchBearerToken(ctx context.Context, client *http.Client, ch bearerChallen
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
 		return "", 0, err
 	}
 	tok := payload.Token

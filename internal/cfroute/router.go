@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"ocijet/internal/atomicfile"
+	"ocijet/internal/buildinfo"
 	"ocijet/internal/config"
 )
 
@@ -251,7 +253,7 @@ func (r *Router) Probe(ctx context.Context, probeHost, testURL string) ([]Candid
 		stage2Count = 6
 	}
 
-	r.logf("[cfroute] stage 2: benchmarking top %d low-RTT IPs against %s...", stage2Count, testURL)
+	r.logf("[cfroute] stage 2: benchmarking top %d low-RTT IPs...", stage2Count)
 
 	// Stage 2: real HTTPS throughput verification
 	var stage2 []Candidate
@@ -279,6 +281,9 @@ func (r *Router) Probe(ctx context.Context, probeHost, testURL string) ([]Candid
 		}(item.ip, item.rtt)
 	}
 	wg2.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if len(stage2) == 0 {
 		// Fallback to stage 1 lowest-RTT IPs if speed endpoint was unreachable
@@ -303,7 +308,7 @@ func (r *Router) Probe(ctx context.Context, probeHost, testURL string) ([]Candid
 	}
 
 	r.mu.Lock()
-	r.candidates = stage2
+	r.candidates = append([]Candidate(nil), stage2...)
 	r.rrIdx = 0
 	r.mu.Unlock()
 
@@ -318,7 +323,7 @@ func probeTLSRTT(ctx context.Context, ip, sni string, timeout time.Duration) (ti
 	if err != nil {
 		return 0, err
 	}
-	defer rawConn.Close()
+	defer func() { _ = rawConn.Close() }()
 	_ = rawConn.SetDeadline(time.Now().Add(timeout))
 
 	// Fragment TLS ClientHello (64B + 30ms) so ISP SNI resets don't break CF probing
@@ -359,14 +364,14 @@ func probeThroughput(ctx context.Context, ip, testURL string, timeout time.Durat
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "ocijet/0.1")
+	req.Header.Set("User-Agent", buildinfo.UserAgent)
 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return 0, fmt.Errorf("unexpected status %d", resp.StatusCode)
@@ -410,7 +415,7 @@ func (r *Router) saveCache(candidates []Candidate) {
 	if r.cachePath == "" || len(candidates) == 0 {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(r.cachePath), 0o755)
+	_ = os.MkdirAll(filepath.Dir(r.cachePath), 0o700)
 	cf := cacheFile{
 		UpdatedAt:  time.Now(),
 		Candidates: candidates,
@@ -419,10 +424,7 @@ func (r *Router) saveCache(candidates []Candidate) {
 	if err != nil {
 		return
 	}
-	tmp := r.cachePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-		_ = os.Rename(tmp, r.cachePath)
-	}
+	_ = atomicfile.WriteBytes(r.cachePath, raw)
 }
 
 type probeFragConn struct {

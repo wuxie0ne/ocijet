@@ -6,10 +6,10 @@ import (
 )
 
 const (
-	MediaTypeOCIImageIndex       = "application/vnd.oci.image.index.v1+json"
-	MediaTypeDockerManifestList  = "application/vnd.docker.distribution.manifest.list.v2+json"
-	MediaTypeOCIImageManifest    = "application/vnd.oci.image.manifest.v1+json"
-	MediaTypeDockerManifestV2    = "application/vnd.docker.distribution.manifest.v2+json"
+	MediaTypeOCIImageIndex      = "application/vnd.oci.image.index.v1+json"
+	MediaTypeDockerManifestList = "application/vnd.docker.distribution.manifest.list.v2+json"
+	MediaTypeOCIImageManifest   = "application/vnd.oci.image.manifest.v1+json"
+	MediaTypeDockerManifestV2   = "application/vnd.docker.distribution.manifest.v2+json"
 )
 
 // AcceptManifestHeader asks registries for OCI Index, Docker Manifest List, OCI Manifest, or Docker V2 Manifest.
@@ -29,10 +29,11 @@ type Platform struct {
 
 // Descriptor describes a content-addressed OCI object.
 type Descriptor struct {
-	MediaType string    `json:"mediaType"`
-	Size      int64     `json:"size"`
-	Digest    string    `json:"digest"`
-	Platform  *Platform `json:"platform,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	MediaType   string            `json:"mediaType"`
+	Size        int64             `json:"size"`
+	Digest      string            `json:"digest"`
+	Platform    *Platform         `json:"platform,omitempty"`
 }
 
 // ManifestList / OCI Image Index.
@@ -44,6 +45,9 @@ type ManifestList struct {
 
 // ImageManifest represents a single-platform OCI / Docker V2 image manifest.
 type ImageManifest struct {
+	Raw           []byte       `json:"-"`
+	Digest        string       `json:"-"`
+	Selected      *Platform    `json:"-"`
 	SchemaVersion int          `json:"schemaVersion"`
 	MediaType     string       `json:"mediaType"`
 	Config        Descriptor   `json:"config"`
@@ -71,11 +75,8 @@ func SelectPlatform(list ManifestList, targetOS, targetArch, targetVariant strin
 		}
 		v := strings.ToLower(d.Platform.Variant)
 		if targetVariant != "" {
-			if v == targetVariant {
+			if variantMatches(*d.Platform, targetVariant) {
 				return d, nil
-			}
-			if fallback == nil {
-				fallback = d
 			}
 			continue
 		}
@@ -94,5 +95,5 @@ func SelectPlatform(list ManifestList, targetOS, targetArch, targetVariant strin
 	if fallback != nil {
 		return fallback, nil
 	}
-	return nil, fmt.Errorf("no manifest found for platform %s/%s", targetOS, targetArch)
+	return nil, fmt.Errorf("no manifest found for platform %s", Platform{OS: targetOS, Architecture: targetArch, Variant: targetVariant})
 }

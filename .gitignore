@@ -3,3 +3,27 @@
 *.tar
 *.tar.gz
 .DS_Store
+
+# Local configuration, credentials and runtime data
+config.json
+*.local.json
+/ocijet.json
+/.ocijet/
+/.cache/
+/.docker/
+auth.json
+/.config/ocijet/
+cf_ips.json
+mirror_health.json
+.ocijet-*
+.env
+.env.*
+!.env.example
+mise.local.toml
+.mise.local.toml
+*.pem
+*.key
+*.part
+*.part.json
+*.test
+/coverage.out

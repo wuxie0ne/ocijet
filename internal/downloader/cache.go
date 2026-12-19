@@ -1,190 +1,279 @@
 package downloader
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+
+	"ocijet/internal/digest"
 )
 
-// BlobCache manages content-addressed local layer storage under <dir>/blobs/sha256/<hex>.
+// BlobCache manages verified content and incomplete range downloads separately.
 type BlobCache struct {
 	rootDir  string
 	maxBytes int64
 }
 
-// NewBlobCache initializes a BlobCache directory.
 func NewBlobCache(rootDir string, maxGB int64) (*BlobCache, error) {
-	if err := os.MkdirAll(filepath.Join(rootDir, "blobs", "sha256"), 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(rootDir, "tmp"), 0o755); err != nil {
-		return nil, err
-	}
 	if maxGB <= 0 {
 		maxGB = 10
 	}
-	return &BlobCache{
-		rootDir:  rootDir,
-		maxBytes: maxGB * 1024 * 1024 * 1024,
-	}, nil
+	c := &BlobCache{rootDir: rootDir, maxBytes: maxGB << 30}
+	for _, dir := range []string{c.blobs(), c.temp()} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+	}
+	return c, nil
 }
 
-// PathFor returns the final cache file path for a sha256 digest.
-func (c *BlobCache) PathFor(digest string) (string, error) {
-	hexPart, err := digestHex(digest)
+func (c *BlobCache) blobs() string { return filepath.Join(c.rootDir, "blobs", "sha256") }
+func (c *BlobCache) temp() string  { return filepath.Join(c.rootDir, "tmp") }
+
+func (c *BlobCache) PathFor(d string) (string, error) {
+	h, err := digest.Hex(d)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(c.rootDir, "blobs", "sha256", hexPart), nil
+	return filepath.Join(c.blobs(), h), nil
 }
 
-// TempPathFor returns a temporary partial download path.
-func (c *BlobCache) TempPathFor(digest string) (string, error) {
-	hexPart, err := digestHex(digest)
+// A pull holds a shared lock until its archive is closed. Maintenance must
+// never unlink files still being assembled, including in another process.
+func (c *BlobCache) Lock(exclusive bool) (*os.File, error) {
+	f, err := os.Open(c.rootDir)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return filepath.Join(c.rootDir, "tmp", fmt.Sprintf("%s.%d.part", hexPart, time.Now().UnixNano())), nil
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
+	}
+	if err = syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("cache busy: %w", err)
+	}
+	return f, nil
 }
 
-// Lookup checks if a digest exists locally with the expected size.
-// If present, it touches mtime for LRU tracking and returns its path.
-func (c *BlobCache) Lookup(digest string, expectedSize int64) (string, bool) {
-	p, err := c.PathFor(digest)
+func (c *BlobCache) lockBlob(ctx context.Context, hex string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(c.temp(), hex+".lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// HasSize is a cheap hint for local-store discovery. It never authorizes reuse.
+func (c *BlobCache) HasSize(d string, size int64) bool {
+	path, err := c.PathFor(d)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular() && (size <= 0 || fi.Size() == size)
+}
+
+func (c *BlobCache) lookup(ctx context.Context, d string, size int64) (string, bool) {
+	path, err := c.PathFor(d)
+	if err != nil || !c.HasSize(d, size) {
 		return "", false
 	}
-	fi, err := os.Stat(p)
-	if err != nil || fi.IsDir() {
-		return "", false
-	}
-	if expectedSize > 0 && fi.Size() != expectedSize {
-		_ = os.Remove(p)
+	if err := digest.VerifyFile(ctx, path, d); err != nil {
+		if errors.Is(err, digest.ErrMismatch) {
+			_ = os.Remove(path)
+		}
 		return "", false
 	}
 	now := time.Now()
-	_ = os.Chtimes(p, now, now)
-	return p, true
+	_ = os.Chtimes(path, now, now)
+	return path, true
 }
 
-// Commit verifies SHA256 of tmpPath and atomically moves it into the cache.
-func (c *BlobCache) Commit(tmpPath, digest string) (string, error) {
-	if err := VerifyFileSHA256(tmpPath, digest); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	dst, err := c.PathFor(digest)
+func (c *BlobCache) commit(ctx context.Context, tmp, d string) (string, error) {
+	dst, err := c.PathFor(d)
 	if err != nil {
-		_ = os.Remove(tmpPath)
 		return "", err
 	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := digest.VerifyFile(ctx, tmp, d); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
 		return "", err
 	}
 	return dst, nil
 }
 
-// Clean removes all cached blobs and temp files.
-func (c *BlobCache) Clean() (int64, error) {
-	var freed int64
-	for _, sub := range []string{filepath.Join("blobs", "sha256"), "tmp"} {
-		dir := filepath.Join(c.rootDir, sub)
+type Entry struct {
+	Digest   string
+	Size     int64
+	Modified time.Time
+	Partial  bool
+	path     string
+}
+
+func (c *BlobCache) List() ([]Entry, error) {
+	var out []Entry
+	for _, dir := range []string{c.blobs(), c.temp()} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		for _, e := range entries {
-			if info, err := e.Info(); err == nil {
-				freed += info.Size()
+			name := e.Name()
+			partial := dir == c.temp()
+			if partial {
+				if !strings.HasSuffix(name, ".part") {
+					continue
+				}
+				name, _, _ = strings.Cut(name, ".")
 			}
-			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			d := "sha256:" + name
+			if _, err := digest.Hex(d); err != nil {
+				continue
+			}
+			info, err := e.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			size := info.Size()
+			if partial {
+				// Range files may be sparse. Report actual allocated space.
+				if st, ok := info.Sys().(*syscall.Stat_t); ok {
+					size = st.Blocks * 512
+				}
+			}
+			out = append(out, Entry{d, size, info.ModTime(), partial, filepath.Join(dir, e.Name())})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Modified.After(out[j].Modified) })
+	return out, nil
+}
+
+// Verify evicts corrupt content. The next pull fetches it again.
+func (c *BlobCache) Verify(ctx context.Context) (checked, removed int, err error) {
+	lock, err := c.Lock(true)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = lock.Close() }()
+	items, err := c.List()
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, item := range items {
+		if item.Partial {
+			continue
+		}
+		checked++
+		if e := digest.VerifyFile(ctx, item.path, item.Digest); e != nil {
+			if ctx.Err() != nil {
+				return checked, removed, ctx.Err()
+			}
+			if !errors.Is(e, digest.ErrMismatch) {
+				return checked, removed, e
+			}
+			if err := os.Remove(item.path); err != nil {
+				return checked, removed, err
+			}
+			removed++
+		}
+	}
+	return checked, removed, nil
+}
+
+func (c *BlobCache) Clean() (int64, error) {
+	lock, err := c.Lock(true)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = lock.Close() }()
+	items, err := c.List()
+	if err != nil {
+		return 0, err
+	}
+	var freed int64
+	for _, item := range items {
+		if err := os.Remove(item.path); err != nil {
+			return freed, err
+		}
+		freed += item.Size
+	}
+	entries, err := os.ReadDir(c.temp())
+	if err != nil {
+		return freed, err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		hex, ext, _ := strings.Cut(name, ".")
+		_, validErr := digest.Hex("sha256:" + hex)
+		path := filepath.Join(c.temp(), name)
+		if validErr == nil && (ext == "lock" || ext == "part.json") {
+			if err := os.Remove(path); err != nil {
+				return freed, err
+			}
+		} else if !e.IsDir() && strings.HasPrefix(name, "direct-") {
+			if err := os.Remove(path); err != nil {
+				return freed, err
+			}
+		} else if e.IsDir() && strings.HasPrefix(name, "reuse-") {
+			if err := os.RemoveAll(path); err != nil {
+				return freed, err
+			}
 		}
 	}
 	return freed, nil
 }
 
-// Prune evicts oldest cached blobs when total cache size exceeds maxBytes.
+// Prune is best-effort. Another concurrent pull will prune after it exits.
 func (c *BlobCache) Prune() {
-	dir := filepath.Join(c.rootDir, "blobs", "sha256")
-	entries, err := os.ReadDir(dir)
+	lock, err := c.Lock(true)
 	if err != nil {
 		return
 	}
-	type item struct {
-		path  string
-		size  int64
-		mtime time.Time
+	defer func() { _ = lock.Close() }()
+	items, err := c.List()
+	if err != nil {
+		return
 	}
-	var items []item
 	var total int64
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		total += info.Size()
-		items = append(items, item{
-			path:  filepath.Join(dir, e.Name()),
-			size:  info.Size(),
-			mtime: info.ModTime(),
-		})
+	for _, item := range items {
+		total += item.Size
 	}
-	if total <= c.maxBytes {
-		return
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return items[i].mtime.Before(items[j].mtime)
-	})
-	for _, it := range items {
-		if total <= c.maxBytes {
-			break
-		}
+	for i := len(items) - 1; i >= 0 && total > c.maxBytes; i-- {
+		it := items[i]
 		if err := os.Remove(it.path); err == nil {
-			total -= it.size
+			if it.Partial {
+				_ = os.Remove(it.path + ".json")
+			}
+			total -= it.Size
 		}
 	}
-}
-
-// VerifyFileSHA256 computes the SHA256 of path and compares it with "sha256:<hex>".
-func VerifyFileSHA256(path, expectedDigest string) error {
-	wantHex, err := digestHex(expectedDigest)
-	if err != nil {
-		return err
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	gotHex := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(gotHex, wantHex) {
-		return fmt.Errorf("sha256 mismatch: got %s, want %s", gotHex, wantHex)
-	}
-	return nil
-}
-
-func digestHex(digest string) (string, error) {
-	if !strings.HasPrefix(digest, "sha256:") {
-		return "", fmt.Errorf("unsupported digest format %q", digest)
-	}
-	h := strings.TrimPrefix(digest, "sha256:")
-	if len(h) != 64 {
-		return "", fmt.Errorf("invalid sha256 length in %q", digest)
-	}
-	return strings.ToLower(h), nil
 }

@@ -2,541 +2,330 @@ package downloader
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
-	"ocijet/internal/registry"
+	"ocijet/internal/atomicfile"
 )
 
-// ProgressFunc receives live download progress updates for a blob.
-type ProgressFunc func(downloaded, total, speedBPS int64)
-
-type mirrorState struct {
-	client        *registry.Client
-	mu            sync.Mutex
-	ewmaSpeedBPS  int64
-	failures      int
-	cooldownUntil time.Time
-	noRange       bool
+// Checkpoints contain offsets only. Partial bytes are never trusted until
+// the entire file has passed the manifest's SHA256 check.
+type checkpoint struct {
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+	Chunk  int64  `json:"chunk"`
+	Done   []byte `json:"done"`
 }
 
-func (m *mirrorState) isAvailable() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return time.Now().After(m.cooldownUntil)
+type inFlight struct {
+	owner    *mirrorState
+	start    time.Time
+	attempts int
+	received int64
 }
 
-func (m *mirrorState) speed() int64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.ewmaSpeedBPS
+type rangeFile struct {
+	mu   sync.Mutex
+	file *os.File
+	checkpoint
+	active             map[int]*inFlight
+	next, remaining    int
+	completed, resumed int64
+	started, lastSave  time.Time
+	progress           ProgressFunc
 }
 
-func (m *mirrorState) recordSuccess(bytes int64, dur time.Duration) {
-	if dur <= 0 {
-		dur = time.Millisecond
+func openRanges(part, dg string, size, chunk int64, progress ProgressFunc) (*rangeFile, error) {
+	count := 1 + (size-1)/chunk
+	if count > 1<<22 {
+		return nil, fmt.Errorf("too many chunks: %d", count)
 	}
-	bps := int64(float64(bytes) / dur.Seconds())
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.failures = 0
-	if m.ewmaSpeedBPS == 0 {
-		m.ewmaSpeedBPS = bps
-	} else {
-		m.ewmaSpeedBPS = (m.ewmaSpeedBPS*3 + bps) / 4
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	r := &rangeFile{file: f, active: make(map[int]*inFlight), remaining: int(count), progress: progress, started: time.Now()}
+	var cp checkpoint
+	if info.Size() == size {
+		if raw, err := os.ReadFile(part + ".json"); err == nil && json.Unmarshal(raw, &cp) == nil && cp.Digest == dg && cp.Size == size && cp.Chunk == chunk && int64(len(cp.Done)) == count {
+			r.checkpoint = cp
+			for i, v := range cp.Done {
+				if v == 1 {
+					r.completed += r.length(i)
+					r.remaining--
+				} else {
+					r.Done[i] = 0
+				}
+			}
+			r.resumed = r.completed
+			return r, nil
+		}
+	}
+	_ = os.Remove(part + ".json")
+	if err := f.Truncate(size); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	r.checkpoint = checkpoint{dg, size, chunk, make([]byte, count)}
+	return r, nil
+}
+
+func (r *rangeFile) length(i int) int64 { return min(r.Chunk, r.Size-int64(i)*r.Chunk) }
+
+func (r *rangeFile) save() error {
+	data, err := json.Marshal(r.checkpoint)
+	if err != nil {
+		return err
+	}
+	r.lastSave = time.Now()
+	return atomicfile.WriteBytes(r.file.Name()+".json", data)
+}
+
+// claim returns a half-open run of pending chunks. A slow tail chunk may
+// be requested twice, but only the first completed copy is written.
+func (r *rangeFile) claim(m *mirrorState, bulk int, hedge bool) (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for r.next < len(r.Done) && (r.Done[r.next] != 0 || r.active[r.next] != nil) {
+		r.next++
+	}
+	now := time.Now()
+	if r.next < len(r.Done) {
+		first := r.next
+		for r.next < len(r.Done) && r.next-first < bulk && r.Done[r.next] == 0 && r.active[r.next] == nil {
+			r.active[r.next] = &inFlight{owner: m, start: now, attempts: 1}
+			r.next++
+		}
+		return first, r.next
+	}
+	if !hedge {
+		return 0, 0
+	}
+	for i, a := range r.active {
+		if a.attempts == 1 && a.owner != m && now.Sub(a.start) > 5*time.Second {
+			a.attempts++
+			return i, i + 1
+		}
+	}
+	return 0, 0
+}
+
+func (r *rangeFile) release(first, end int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := first; i < end; i++ {
+		if a := r.active[i]; a != nil {
+			a.attempts--
+			if a.attempts == 0 {
+				delete(r.active, i)
+				r.next = min(i, r.next)
+			}
+		}
 	}
 }
 
-func (m *mirrorState) recordError(err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var rl *registry.RateLimitError
-	if errors.As(err, &rl) {
-		m.cooldownUntil = time.Now().Add(rl.RetryAfter)
-		return
+// Count at most one copy of each in-flight chunk, including hedged requests.
+func (r *rangeFile) reportLocked() {
+	done := r.completed
+	for _, a := range r.active {
+		done += a.received
 	}
-	m.failures++
-	backoff := time.Duration(5*m.failures) * time.Second
-	if backoff > 60*time.Second {
-		backoff = 60 * time.Second
-	}
-	m.cooldownUntil = time.Now().Add(backoff)
+	report(r.progress, done, r.Size, done-r.resumed, r.started)
 }
 
-// MultiDownloader downloads OCI blobs concurrently across multiple mirrors with
-// Range chunking, Bulk Range merging, straggler hedging, SHA256 verification, and local caching.
-type MultiDownloader struct {
-	mirrors       []*mirrorState
-	cache         *BlobCache
-	chunkSize     int64
-	maxBulkChunks int
-	workersPerMir int
-	logf          func(format string, args ...any)
+func (r *rangeFile) readBlock(reader io.Reader, i int, block []byte) error {
+	last := time.Now()
+	for offset := 0; offset < len(block); {
+		n, err := reader.Read(block[offset:])
+		offset += n
+		if offset == len(block) {
+			return nil
+		}
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		if r.progress != nil && time.Since(last) >= 150*time.Millisecond {
+			last = time.Now()
+			r.mu.Lock()
+			if a := r.active[i]; a != nil && int64(offset) > a.received {
+				a.received = int64(offset)
+				r.reportLocked()
+			}
+			r.mu.Unlock()
+		}
+	}
+	return nil
 }
 
-// Options configures MultiDownloader.
-type Options struct {
-	ChunkSize     int64
-	MaxBulkChunks int
-	WorkersPerMir int
-	Logf          func(format string, args ...any)
+func (r *rangeFile) write(i int, b []byte) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Done[i] != 0 {
+		return r.remaining == 0, nil
+	}
+	if _, err := r.file.WriteAt(b, int64(i)*r.Chunk); err != nil {
+		return false, err
+	}
+	r.Done[i] = 1
+	delete(r.active, i)
+	r.remaining--
+	r.completed += int64(len(b))
+	r.reportLocked()
+	if r.remaining > 0 && time.Since(r.lastSave) >= time.Second {
+		if err := r.save(); err != nil {
+			return false, err
+		}
+	}
+	return r.remaining == 0, nil
 }
 
-// NewMultiDownloader creates a new multi-source blob downloader.
-func NewMultiDownloader(clients []*registry.Client, cache *BlobCache, opts Options) *MultiDownloader {
-	if opts.ChunkSize < 1<<20 {
-		opts.ChunkSize = 4 << 20
-	}
-	if opts.MaxBulkChunks < 1 {
-		opts.MaxBulkChunks = 4
-	}
-	if opts.WorkersPerMir < 1 {
-		opts.WorkersPerMir = 1
-	}
-	if opts.Logf == nil {
-		opts.Logf = func(string, ...any) {}
-	}
-	states := make([]*mirrorState, len(clients))
-	for i, c := range clients {
-		states[i] = &mirrorState{client: c}
-	}
-	return &MultiDownloader{
-		mirrors:       states,
-		cache:         cache,
-		chunkSize:     opts.ChunkSize,
-		maxBulkChunks: opts.MaxBulkChunks,
-		workersPerMir: opts.WorkersPerMir,
-		logf:          opts.Logf,
-	}
-}
-
-type chunkStatus int
-
-const (
-	chunkPending chunkStatus = iota
-	chunkInflight
-	chunkDone
-)
-
-type chunkTask struct {
-	index        int
-	start        int64
-	end          int64 // inclusive
-	status       chunkStatus
-	inflightAt   time.Time
-	inflightName string
-	hedged       bool
-}
-
-// DownloadBlob fetches a blob into the local cache and returns its verified file path.
-func (d *MultiDownloader) DownloadBlob(ctx context.Context, repo, digest string, totalSize int64, onProgress ProgressFunc) (string, bool, error) {
-	if path, ok := d.cache.Lookup(digest, totalSize); ok {
-		return path, true, nil
-	}
-
-	// Small blobs skip chunking overhead and stream directly from the best mirror.
-	if totalSize <= 0 || totalSize <= d.chunkSize {
-		path, err := d.downloadDirect(ctx, repo, digest, totalSize, onProgress)
-		return path, false, err
-	}
-
-	path, err := d.downloadMultiRange(ctx, repo, digest, totalSize, onProgress)
-	if err == nil {
-		return path, false, nil
-	}
-
-	// Graceful fallback to single-stream direct download if Range fails across all mirrors.
-	d.logf("[downloader] multi-range failed for %s (%v), falling back to direct stream", shortDigest(digest), err)
-	path, derr := d.downloadDirect(ctx, repo, digest, totalSize, onProgress)
-	return path, false, derr
-}
-
-func (d *MultiDownloader) downloadMultiRange(ctx context.Context, repo, digest string, totalSize int64, onProgress ProgressFunc) (string, error) {
-	tmpPath, err := d.cache.TempPathFor(digest)
+func (d *MultiDownloader) downloadRanges(ctx context.Context, repo, dg, part string, size int64, progress ProgressFunc) (string, error) {
+	r, err := openRanges(part, dg, size, d.opts.ChunkSize, progress)
 	if err != nil {
 		return "", err
 	}
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-	if err != nil {
-		return "", err
-	}
-	if err := f.Truncate(totalSize); err != nil {
-		f.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-
-	// Build chunk table
-	numChunks := int((totalSize + d.chunkSize - 1) / d.chunkSize)
-	chunks := make([]chunkTask, numChunks)
-	for i := 0; i < numChunks; i++ {
-		start := int64(i) * d.chunkSize
-		end := start + d.chunkSize - 1
-		if end >= totalSize {
-			end = totalSize - 1
+	if r.resumed > 0 {
+		if d.opts.OnResume != nil {
+			d.opts.OnResume(dg, r.resumed)
 		}
-		chunks[i] = chunkTask{
-			index:  i,
-			start:  start,
-			end:    end,
-			status: chunkPending,
-		}
+		report(progress, r.resumed, size, 0, r.started)
 	}
-
-	var (
-		mu             sync.Mutex
-		doneCount      int
-		downloadedByte atomic.Int64
-		startTime      = time.Now()
-		runCtx, cancel = context.WithCancel(ctx)
-	)
+	run, cancel := context.WithCancel(ctx)
 	defer cancel()
-
-	// Helper to claim 1..maxBulk contiguous pending chunks, or hedge a stalled chunk
-	claimChunks := func(ms *mirrorState) (indices []int, start, end int64, hedged bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		if doneCount >= numChunks {
-			return nil, 0, 0, false
-		}
-
-		// Determine how many contiguous chunks to merge for this mirror (Bulk Range)
-		wantBulk := 1
-		spd := ms.speed()
-		if spd >= 4<<20 { // >= 4 MB/s
-			wantBulk = d.maxBulkChunks
-		} else if spd >= 1<<20 { // >= 1 MB/s
-			wantBulk = 2
-			if wantBulk > d.maxBulkChunks {
-				wantBulk = d.maxBulkChunks
-			}
-		}
-
-		// 1. Find first pending chunk and optionally merge contiguous pending chunks
-		for i := 0; i < numChunks; i++ {
-			if chunks[i].status != chunkPending {
-				continue
-			}
-			first := i
-			last := i
-			for last+1 < numChunks && (last-first+1) < wantBulk && chunks[last+1].status == chunkPending {
-				last++
-			}
-			now := time.Now()
-			for j := first; j <= last; j++ {
-				chunks[j].status = chunkInflight
-				chunks[j].inflightAt = now
-				chunks[j].inflightName = ms.client.Mirror.Name
-				indices = append(indices, j)
-			}
-			return indices, chunks[first].start, chunks[last].end, false
-		}
-
-		// 2. Straggler hedging: no pending chunks left; race any chunk stalled > 5s on another mirror
-		now := time.Now()
-		for i := 0; i < numChunks; i++ {
-			c := &chunks[i]
-			if c.status == chunkInflight && !c.hedged && c.inflightName != ms.client.Mirror.Name && now.Sub(c.inflightAt) > 5*time.Second {
-				c.hedged = true
-				return []int{i}, c.start, c.end, true
-			}
-		}
-		return nil, 0, 0, false
-	}
-
-	releaseChunks := func(indices []int, hedged bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, idx := range indices {
-			if chunks[idx].status == chunkDone {
-				continue
-			}
-			if hedged {
-				chunks[idx].hedged = false
-			} else {
-				chunks[idx].status = chunkPending
-			}
-		}
-	}
-
-	markDone := func(indices []int) (allDone bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, idx := range indices {
-			if chunks[idx].status != chunkDone {
-				chunks[idx].status = chunkDone
-				doneCount++
-			}
-		}
-		return doneCount >= numChunks
-	}
-
-	// Progress reporter goroutine
-	var progWg sync.WaitGroup
-	if onProgress != nil {
-		progWg.Add(1)
-		go func() {
-			defer progWg.Done()
-			ticker := time.NewTicker(250 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-runCtx.Done():
-					return
-				case <-ticker.C:
-					dl := downloadedByte.Load()
-					elapsed := time.Since(startTime).Seconds()
-					var bps int64
-					if elapsed > 0 {
-						bps = int64(float64(dl) / elapsed)
-					}
-					onProgress(dl, totalSize, bps)
-				}
-			}
-		}()
-	}
-
 	var wg sync.WaitGroup
-	for _, ms := range d.mirrors {
-		for w := 0; w < d.workersPerMir; w++ {
-			wg.Add(1)
-			go func(m *mirrorState) {
-				defer wg.Done()
-				consecutiveFails := 0
-				for {
-					if runCtx.Err() != nil {
-						return
-					}
-					if m.noRange || !m.isAvailable() {
-						// Check if all done or wait briefly if other mirrors might still need help
-						mu.Lock()
-						finished := doneCount >= numChunks
-						mu.Unlock()
-						if finished || m.noRange || consecutiveFails >= 3 {
-							return
-						}
-						select {
-						case <-runCtx.Done():
-							return
-						case <-time.After(500 * time.Millisecond):
-							continue
-						}
-					}
-
-					indices, start, end, hedged := claimChunks(m)
-					if len(indices) == 0 {
-						mu.Lock()
-						finished := doneCount >= numChunks
-						mu.Unlock()
-						if finished {
-							return
-						}
-						select {
-						case <-runCtx.Done():
-							return
-						case <-time.After(300 * time.Millisecond):
-							continue
-						}
-					}
-
-					expectedLen := end - start + 1
-					reqStart := time.Now()
-					resp, err := m.client.OpenBlobRange(runCtx, repo, digest, start, end)
-					if err != nil {
-						m.recordError(err)
-						releaseChunks(indices, hedged)
-						consecutiveFails++
-						if consecutiveFails >= 3 {
-							return
-						}
-						continue
-					}
-
-					if resp.StatusCode == http.StatusOK && (start > 0 || expectedLen < totalSize) {
-						// Mirror ignored Range header and sent full object
-						resp.Body.Close()
-						m.mu.Lock()
-						m.noRange = true
-						m.mu.Unlock()
-						releaseChunks(indices, hedged)
-						return
-					}
-
-					// Stream response body directly into file at offset `start`
-					written, rerr := copyToFileAt(runCtx, f, start, expectedLen, resp.Body, &downloadedByte)
-					resp.Body.Close()
-
-					if rerr != nil || written != expectedLen {
-						if rerr == nil {
-							rerr = fmt.Errorf("short range read: got %d, want %d", written, expectedLen)
-						}
-						m.recordError(rerr)
-						releaseChunks(indices, hedged)
-						consecutiveFails++
-						if consecutiveFails >= 3 {
-							return
-						}
-						continue
-					}
-
-					consecutiveFails = 0
-					m.recordSuccess(written, time.Since(reqStart))
-					if markDone(indices) {
-						cancel()
-						return
-					}
-				}
-			}(ms)
+	if r.remaining > 0 {
+		for _, m := range d.mirrors {
+			for w := 0; w < min(d.opts.WorkersPerMir, len(r.Done)); w++ {
+				wg.Add(1)
+				go func() { defer wg.Done(); d.rangeWorker(run, cancel, m, repo, r) }()
+			}
 		}
 	}
-
 	wg.Wait()
-	cancel()
-	progWg.Wait()
-
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+	if r.remaining > 0 {
+		err = r.save()
+		closeErr := r.file.Close()
+		if err != nil {
+			return "", err
+		}
+		if closeErr != nil {
+			return "", closeErr
+		}
+		return "", fmt.Errorf("%d/%d chunks missing", r.remaining, len(r.Done))
+	}
+	if err := r.file.Close(); err != nil {
 		return "", err
 	}
-
-	if doneCount < numChunks {
-		_ = os.Remove(tmpPath)
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		return "", fmt.Errorf("incomplete range download: %d/%d chunks completed", doneCount, numChunks)
+	path, err := d.cache.commit(ctx, part, dg)
+	if err != nil && ctx.Err() != nil {
+		_ = r.save()
+		return "", ctx.Err()
 	}
-
-	if onProgress != nil {
-		elapsed := time.Since(startTime).Seconds()
-		var bps int64
-		if elapsed > 0 {
-			bps = int64(float64(totalSize) / elapsed)
-		}
-		onProgress(totalSize, totalSize, bps)
+	_ = os.Remove(part + ".json")
+	if err != nil {
+		_ = os.Remove(part)
 	}
-
-	return d.cache.Commit(tmpPath, digest)
+	return path, err
 }
 
-func (d *MultiDownloader) downloadDirect(ctx context.Context, repo, digest string, totalSize int64, onProgress ProgressFunc) (string, error) {
-	var lastErr error
-	for _, ms := range d.mirrors {
-		if !ms.isAvailable() {
-			continue
-		}
-		tmpPath, err := d.cache.TempPathFor(digest)
+func (d *MultiDownloader) rangeWorker(ctx context.Context, cancel context.CancelFunc, m *mirrorState, repo string, r *rangeFile) {
+	for ctx.Err() == nil && !m.noRange.Load() && !m.readyAt().After(time.Now()) {
+		release, err := d.acquire(ctx, m)
 		if err != nil {
-			return "", err
+			return
 		}
-
-		start := time.Now()
-		resp, err := ms.client.OpenBlobDirect(ctx, repo, digest)
-		if err != nil {
-			ms.recordError(err)
-			lastErr = err
+		if ctx.Err() != nil || m.noRange.Load() || m.readyAt().After(time.Now()) {
+			release()
+			return
+		}
+		bulk := 1
+		if speed := m.speed.Load(); speed >= 4<<20 {
+			bulk = d.opts.MaxBulkChunks
+		} else if speed >= 1<<20 {
+			bulk = min(2, d.opts.MaxBulkChunks)
+		}
+		first, end := r.claim(m, bulk, d.opts.LimitRate == 0)
+		if first == end {
+			release()
+			if waitUntil(ctx, time.Now().Add(200*time.Millisecond)) != nil {
+				return
+			}
 			continue
 		}
-
-		f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
-		if err != nil {
-			resp.Body.Close()
-			return "", err
+		// Borrow only while holding a connection slot, not per layer worker.
+		var buf []byte
+		select {
+		case buf = <-d.buffers:
+		default:
+			buf = make([]byte, r.Chunk)
 		}
-
-		var downloaded atomic.Int64
-		buf := make([]byte, 64<<10)
-		var copyErr error
-		for {
-			if ctx.Err() != nil {
-				copyErr = ctx.Err()
-				break
-			}
-			n, rerr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, werr := f.Write(buf[:n]); werr != nil {
-					copyErr = werr
-					break
-				}
-				dl := downloaded.Add(int64(n))
-				if onProgress != nil {
-					elapsed := time.Since(start).Seconds()
-					var bps int64
-					if elapsed > 0 {
-						bps = int64(float64(dl) / elapsed)
-					}
-					onProgress(dl, totalSize, bps)
-				}
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				copyErr = rerr
-				break
-			}
+		started := time.Now()
+		done, err := d.readRange(ctx, m, repo, r, first, end, buf)
+		d.buffers <- buf
+		r.release(first, end)
+		if done {
+			cancel()
 		}
-		resp.Body.Close()
-		f.Close()
-
-		if copyErr != nil {
-			_ = os.Remove(tmpPath)
-			ms.recordError(copyErr)
-			lastErr = copyErr
-			continue
+		if err != nil && ctx.Err() == nil {
+			m.failed(err)
+			d.opts.Logf("[range] %s: %v", m.client.Mirror.Name, err)
 		}
-
-		ms.recordSuccess(downloaded.Load(), time.Since(start))
-		path, cerr := d.cache.Commit(tmpPath, digest)
-		if cerr != nil {
-			ms.recordError(cerr)
-			lastErr = cerr
-			continue
+		release()
+		if err != nil || done {
+			return
 		}
-		return path, nil
+		n := min(int64(end)*r.Chunk, r.Size) - int64(first)*r.Chunk
+		bps := int64(float64(n) / time.Since(started).Seconds())
+		if old := m.speed.Load(); old > 0 {
+			bps = (old*3 + bps) / 4
+		}
+		m.speed.Store(bps)
 	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no healthy mirrors available")
-	}
-	return "", lastErr
 }
 
-func copyToFileAt(ctx context.Context, f *os.File, offset, maxLen int64, r io.Reader, counter *atomic.Int64) (int64, error) {
-	buf := make([]byte, 64<<10)
-	var written int64
-	lr := io.LimitReader(r, maxLen)
-	for written < maxLen {
-		if ctx.Err() != nil {
-			return written, ctx.Err()
+func (d *MultiDownloader) readRange(ctx context.Context, m *mirrorState, repo string, r *rangeFile, first, end int, buf []byte) (bool, error) {
+	attempt, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start := int64(first) * r.Chunk
+	last := min(int64(end)*r.Chunk, r.Size) - 1
+	resp, err := m.client.OpenBlobRange(attempt, repo, r.Digest, start, last)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusPartialContent {
+		m.noRange.Store(true)
+		return false, errors.New("server ignored Range")
+	}
+	expected := fmt.Sprintf("bytes %d-%d/%d", start, last, r.Size)
+	if resp.Header.Get("Content-Range") != expected || (resp.ContentLength >= 0 && resp.ContentLength != last-start+1) {
+		m.noRange.Store(true)
+		return false, fmt.Errorf("expected Content-Range %s", expected)
+	}
+	reader := transferReader{attempt, cancel, resp.Body, d.opts.IdleTimeout, &d.limit}
+	for i := first; i < end; i++ {
+		block := buf[:r.length(i)]
+		if err := r.readBlock(reader, i, block); err != nil {
+			return false, err
 		}
-		n, rerr := lr.Read(buf)
-		if n > 0 {
-			if _, werr := f.WriteAt(buf[:n], offset+written); werr != nil {
-				return written, werr
-			}
-			written += int64(n)
-			counter.Add(int64(n))
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return written, rerr
+		if done, err := r.write(i, block); done || err != nil {
+			return done, err
 		}
 	}
-	return written, nil
-}
-
-func shortDigest(d string) string {
-	if len(d) > 19 {
-		return d[:19]
-	}
-	return d
+	return false, nil
 }

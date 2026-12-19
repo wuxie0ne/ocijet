@@ -2,7 +2,11 @@ package imageref
 
 import (
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
+
+	"ocijet/internal/digest"
 )
 
 // Ref represents a normalized OCI/Docker image reference.
@@ -14,6 +18,17 @@ type Ref struct {
 	Digest     string // e.g., "sha256:..." (optional)
 }
 
+var (
+	repoPattern = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|-+|/)[a-z0-9]+)*$`)
+	tagPattern  = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$`)
+)
+
+// ValidRegistry accepts only a hostname or IP, optionally with a port.
+func ValidRegistry(first string) bool {
+	u, err := url.Parse("https://" + first)
+	return err == nil && u.Hostname() != "" && u.Host == first && u.User == nil && !strings.HasSuffix(first, ":")
+}
+
 // Parse normalizes an OCI/Docker image reference string.
 func Parse(input string) (Ref, error) {
 	raw := strings.TrimSpace(input)
@@ -22,12 +37,12 @@ func Parse(input string) (Ref, error) {
 	}
 
 	work := raw
-	var digest string
+	var dg string
 	if idx := strings.Index(work, "@"); idx != -1 {
-		digest = work[idx+1:]
+		dg = work[idx+1:]
 		work = work[:idx]
-		if !strings.HasPrefix(digest, "sha256:") || len(digest) < 15 {
-			return Ref{}, fmt.Errorf("invalid digest %q", digest)
+		if _, err := digest.Hex(dg); err != nil {
+			return Ref{}, err
 		}
 	}
 
@@ -37,6 +52,9 @@ func Parse(input string) (Ref, error) {
 	if slash := strings.Index(work, "/"); slash != -1 {
 		first := work[:slash]
 		if strings.ContainsAny(first, ".:") || first == "localhost" {
+			if !ValidRegistry(first) {
+				return Ref{}, fmt.Errorf("invalid registry name")
+			}
 			registry = strings.ToLower(first)
 			rest = work[slash+1:]
 		}
@@ -55,14 +73,14 @@ func Parse(input string) (Ref, error) {
 	if colon > lastSlash {
 		tag = rest[colon+1:]
 		rest = rest[:colon]
-		if tag == "" {
-			return Ref{}, fmt.Errorf("empty tag in %q", raw)
+		if !tagPattern.MatchString(tag) {
+			return Ref{}, fmt.Errorf("invalid tag in %q", raw)
 		}
 	}
 
-	repo := strings.Trim(rest, "/")
-	if repo == "" {
-		return Ref{}, fmt.Errorf("empty repository in %q", raw)
+	repo := rest
+	if !repoPattern.MatchString(repo) {
+		return Ref{}, fmt.Errorf("invalid repository in %q", raw)
 	}
 
 	// Docker Hub official images live under "library/".
@@ -70,7 +88,7 @@ func Parse(input string) (Ref, error) {
 		repo = "library/" + repo
 	}
 
-	if tag == "" && digest == "" {
+	if tag == "" && dg == "" {
 		tag = "latest"
 	}
 
@@ -79,7 +97,7 @@ func Parse(input string) (Ref, error) {
 		Registry:   registry,
 		Repository: repo,
 		Tag:        tag,
-		Digest:     digest,
+		Digest:     dg,
 	}, nil
 }
 

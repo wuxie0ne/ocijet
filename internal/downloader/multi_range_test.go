@@ -1,7 +1,6 @@
 package downloader
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +12,7 @@ import (
 	"testing"
 
 	"ocijet/internal/config"
+	content "ocijet/internal/digest"
 	"ocijet/internal/registry"
 )
 
@@ -76,9 +76,8 @@ func TestMultiRangeDownloadAndCache(t *testing.T) {
 		t.Fatalf("expected cache hit on second download, got path=%q hit=%v err=%v", path2, hit2, err)
 	}
 
-	if err := VerifyFileSHA256(path, digest); err != nil {
+	if err := content.VerifyFile(t.Context(), path, digest); err != nil {
 		t.Fatalf("VerifyFileSHA256 failed: %v", err)
 	}
 
-	_ = bytes.Equal(nil, nil)
 }

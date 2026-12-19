@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="308" viewBox="0 0 960 308" role="img" aria-labelledby="title desc">
+  <title id="title">ocijet pull · terminal preview</title>
+  <desc id="desc">A local fixture at 81 percent. Two layers are downloading concurrently at a combined 2 MiB/s and one layer is cached.</desc>
+  <rect width="960" height="308" rx="17" fill="#0c192e"/>
+  <path d="M0 44H960" stroke="#20334f"/>
+  <circle cx="28" cy="22" r="6" fill="#fa826c"/>
+  <circle cx="49" cy="22" r="6" fill="#ffcc76"/>
+  <circle cx="70" cy="22" r="6" fill="#56e3bc"/>
+  <g font-family="'JetBrains Mono', 'DejaVu Sans Mono', monospace" font-size="20" fill="#dfeaff">
+    <text x="480" y="28" text-anchor="middle" fill="#9fb4cf" font-size="16">ocijet · local demo</text>
+    <text x="34" y="81"><tspan fill="#56e3bc">$ </tspan><tspan font-weight="700">ocijet pull</tspan> demo:v1 <tspan fill="#94cfff">--limit-rate</tspan> 2M <tspan fill="#94cfff">-o</tspan> demo.tar</text>
+    <text x="34" y="114" fill="#a6bad5">Pulling docker.io/library/demo:v1<tspan dx="24">linux/amd64</tspan></text>
+    <text x="58" y="143" fill="#a6bad5">3 layers · 1 mirror · manifest via local</text>
+    <g fill="#94cfff">
+      <text x="70" y="181">1<tspan x="106">e6a1f99a2c91</tspan></text>
+      <text x="70" y="211">2<tspan x="106">658b70d33495</tspan></text>
+      <text x="70" y="241">3<tspan x="106">0d46fb41fe09</tspan></text>
+    </g>
+    <g text-anchor="end">
+      <text x="394" y="181">4.3 MiB</text>
+      <text x="394" y="211">2.6 MiB</text>
+      <text x="394" y="241">1000.5 KiB</text>
+    </g>
+    <g stroke="#415776" stroke-width="2">
+      <path d="M418 174h168M418 204h168M142 276h168"/>
+    </g>
+    <g stroke="#44dfd3" stroke-width="5">
+      <path d="M418 174h108M418 204h156M142 276h132"/>
+    </g>
+    <text x="610" y="181">67%<tspan x="670">1.1 MiB/s</tspan></text>
+    <text x="610" y="211">97%<tspan x="670">933.9 KiB/s</tspan></text>
+    <path d="m420 234 5 5 10-13" fill="none" stroke="#56e3bc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="445" y="241">cached</text>
+    <text x="58" y="283"><tspan font-weight="700">Total</tspan><tspan x="334">81%</tspan><tspan x="394">2.0 MiB/s</tspan><tspan x="526">ETA 1s</tspan></text>
+  </g>
+</svg>

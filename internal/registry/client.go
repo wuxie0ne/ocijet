@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"ocijet/internal/buildinfo"
 	"ocijet/internal/cfroute"
 	"ocijet/internal/config"
+	"ocijet/internal/digest"
 	"ocijet/internal/transport"
 )
 
@@ -37,6 +40,7 @@ type Client struct {
 	httpClient    *http.Client
 	noRedirClient *http.Client
 	tokens        *authCache
+	basic         string
 
 	redirMu   sync.RWMutex
 	redirects map[string]redirectEntry
@@ -67,12 +71,12 @@ func (c *Client) Ping(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "ocijet/0.1")
-	resp, err := c.httpClient.Do(req)
+	req.Header.Set("User-Agent", buildinfo.UserAgent)
+	resp, err := doHTTP(c.httpClient, req)
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	// Both 200 and 401 (auth required) mean the registry V2 endpoint is alive
@@ -100,6 +104,7 @@ func (c *Client) FetchManifest(ctx context.Context, repo, ref, targetOS, targetA
 		}
 	}
 
+	var selected *Platform
 	if isList {
 		var list ManifestList
 		if err := json.Unmarshal(body, &list); err != nil {
@@ -109,19 +114,26 @@ func (c *Client) FetchManifest(ctx context.Context, repo, ref, targetOS, targetA
 		if err != nil {
 			return nil, err
 		}
+		if _, err := digest.Hex(desc.Digest); err != nil {
+			return nil, err
+		}
+		selected = desc.Platform
 		body, _, err = c.fetchManifestRaw(ctx, repo, desc.Digest)
 		if err != nil {
 			return nil, fmt.Errorf("fetch platform manifest %s: %w", desc.Digest, err)
 		}
+		if desc.Size != int64(len(body)) {
+			return nil, fmt.Errorf("platform manifest size mismatch")
+		}
 	}
-
 	var manifest ImageManifest
 	if err := json.Unmarshal(body, &manifest); err != nil {
 		return nil, fmt.Errorf("parse image manifest: %w", err)
 	}
-	if manifest.Config.Digest == "" || len(manifest.Layers) == 0 {
-		return nil, fmt.Errorf("invalid manifest: missing config or layers")
+	if err := manifest.validate(); err != nil {
+		return nil, err
 	}
+	manifest.Raw, manifest.Digest, manifest.Selected = body, digest.Sum(body), selected
 	return &manifest, nil
 }
 
@@ -133,34 +145,53 @@ func (c *Client) fetchManifestRaw(ctx context.Context, repo, ref string) ([]byte
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, "", parseRateLimit(c.Mirror.Name, resp)
 	}
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, "", fmt.Errorf("manifest HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, "", fmt.Errorf("manifest HTTP %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (10<<20)+1))
 	if err != nil {
 		return nil, "", err
+	}
+	if len(data) > 10<<20 {
+		return nil, "", fmt.Errorf("manifest exceeds 10 MiB")
+	}
+	for _, expected := range []string{ref, resp.Header.Get("Docker-Content-Digest")} {
+		if strings.HasPrefix(expected, "sha256:") {
+			if err := digest.Verify(data, expected); err != nil {
+				return nil, "", fmt.Errorf("manifest: %w", err)
+			}
+		}
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
 
 // FetchBlobBytes downloads a small blob (such as image config JSON) into memory.
-func (c *Client) FetchBlobBytes(ctx context.Context, repo, digest string, maxBytes int64) ([]byte, error) {
-	resp, err := c.OpenBlobDirect(ctx, repo, digest)
+func (c *Client) FetchBlobBytes(ctx context.Context, repo, expected string, maxBytes int64) ([]byte, error) {
+	resp, err := c.OpenBlobDirect(ctx, repo, expected)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if maxBytes <= 0 {
 		maxBytes = 10 << 20
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("blob exceeds %d bytes", maxBytes)
+	}
+	if err := digest.Verify(data, expected); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // OpenBlobDirect opens a full streaming GET for a blob (no Range header).
@@ -171,11 +202,11 @@ func (c *Client) OpenBlobDirect(ctx context.Context, repo, digest string) (*http
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, parseRateLimit(c.Mirror.Name, resp)
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("blob direct HTTP %d", resp.StatusCode)
 	}
 	return resp, nil
@@ -192,17 +223,17 @@ func (c *Client) OpenBlobRange(ctx context.Context, repo, digest string, start, 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err == nil {
 			req.Header.Set("Range", rangeHeader)
-			req.Header.Set("User-Agent", "ocijet/0.1")
-			resp, derr := c.httpClient.Do(req)
+			req.Header.Set("User-Agent", buildinfo.UserAgent)
+			resp, derr := doHTTP(c.httpClient, req)
 			if derr == nil {
 				if resp.StatusCode == http.StatusPartialContent || resp.StatusCode == http.StatusOK {
 					return resp, nil
 				}
 				if resp.StatusCode == http.StatusTooManyRequests {
-					resp.Body.Close()
+					_ = resp.Body.Close()
 					return nil, parseRateLimit(c.Mirror.Name, resp)
 				}
-				resp.Body.Close()
+				_ = resp.Body.Close()
 			}
 			// Cached redirect expired or failed; invalidate and re-fetch via registry
 			c.deleteRedirect(cacheKey)
@@ -219,20 +250,22 @@ func (c *Client) OpenBlobRange(ctx context.Context, repo, digest string, start, 
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, parseRateLimit(c.Mirror.Name, resp)
 	}
 
 	// Capture 301/302/303/307/308 redirect
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		loc := resp.Header.Get("Location")
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if loc == "" {
 			return nil, fmt.Errorf("redirect %d with empty Location", resp.StatusCode)
 		}
-		if resolved, err := resp.Request.URL.Parse(loc); err == nil {
-			loc = resolved.String()
+		resolved, err := resp.Request.URL.Parse(loc)
+		if err != nil || resolved.User != nil || (resolved.Scheme != "https" && resp.Request.URL.Scheme == "https") {
+			return nil, fmt.Errorf("invalid blob redirect")
 		}
+		loc = resolved.String()
 		c.setRedirect(cacheKey, loc, 4*time.Minute)
 
 		req2, err := http.NewRequestWithContext(ctx, http.MethodGet, loc, nil)
@@ -240,25 +273,25 @@ func (c *Client) OpenBlobRange(ctx context.Context, repo, digest string, start, 
 			return nil, err
 		}
 		req2.Header.Set("Range", rangeHeader)
-		req2.Header.Set("User-Agent", "ocijet/0.1")
-		resp2, err := c.httpClient.Do(req2)
+		req2.Header.Set("User-Agent", buildinfo.UserAgent)
+		resp2, err := doHTTP(c.httpClient, req2)
 		if err != nil {
 			c.deleteRedirect(cacheKey)
 			return nil, err
 		}
 		if resp2.StatusCode == http.StatusTooManyRequests {
-			resp2.Body.Close()
+			_ = resp2.Body.Close()
 			return nil, parseRateLimit(c.Mirror.Name, resp2)
 		}
 		if resp2.StatusCode != http.StatusPartialContent && resp2.StatusCode != http.StatusOK {
-			resp2.Body.Close()
+			_ = resp2.Body.Close()
 			return nil, fmt.Errorf("redirected blob HTTP %d", resp2.StatusCode)
 		}
 		return resp2, nil
 	}
 
 	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		return nil, fmt.Errorf("blob range HTTP %d", resp.StatusCode)
 	}
 	return resp, nil
@@ -277,21 +310,34 @@ func (c *Client) doAuthRequest(ctx context.Context, hc *http.Client, method, tar
 	}
 
 	wwwAuth := resp.Header.Get("WWW-Authenticate")
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	if wwwAuth == "" {
 		return nil, fmt.Errorf("HTTP 401 without WWW-Authenticate")
 	}
 
+	if strings.HasPrefix(strings.ToLower(wwwAuth), "basic ") && c.basic != "" {
+		c.tokens.set(scopeKey, c.basic, time.Hour)
+		return c.doOnce(ctx, hc, method, targetURL, c.basic, headers)
+	}
 	ch, err := parseBearerChallenge(wwwAuth)
 	if err != nil {
 		return nil, err
 	}
-	newTok, ttl, err := fetchBearerToken(ctx, c.httpClient, ch)
+	auth, err := c.tokenAuth(ch.realm)
+	if err != nil {
+		return nil, err
+	}
+	if auth != "" || ch.scope == "" {
+		ch.scope = "repository:" + repo + ":pull"
+	}
+	tokenCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	newTok, ttl, err := fetchBearerToken(tokenCtx, c.noRedirClient, ch, auth)
 	if err != nil {
 		return nil, fmt.Errorf("bearer auth failed: %w", err)
 	}
+	newTok = "Bearer " + newTok
 	c.tokens.set(scopeKey, newTok, ttl)
 
 	return c.doOnce(ctx, hc, method, targetURL, newTok, headers)
@@ -302,14 +348,14 @@ func (c *Client) doOnce(ctx context.Context, hc *http.Client, method, targetURL,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "ocijet/0.1")
+	req.Header.Set("User-Agent", buildinfo.UserAgent)
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Authorization", token)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	return hc.Do(req)
+	return doHTTP(hc, req)
 }
 
 func (c *Client) getRedirect(key string) string {
@@ -341,8 +387,25 @@ func parseRateLimit(mirror string, resp *http.Response) error {
 	d := 30 * time.Second
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil && secs > 0 {
-			d = time.Duration(secs) * time.Second
+			d = time.Duration(min(secs, 86400)) * time.Second
+		} else if until, err := http.ParseTime(ra); err == nil && time.Until(until) > 0 {
+			d = time.Until(until)
 		}
 	}
 	return &RateLimitError{Mirror: mirror, RetryAfter: d}
+}
+
+// Close releases keep-alive connections shared by both redirect policies.
+func (c *Client) Close() { c.httpClient.CloseIdleConnections() }
+
+// Keep signed CDN URLs and token query strings out of diagnostics.
+func doHTTP(hc *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := hc.Do(req)
+	if e, ok := err.(*url.Error); ok {
+		if strings.Contains(e.Err.Error(), "?") {
+			return resp, fmt.Errorf("%s %s: invalid response or redirect", req.Method, req.URL.Host)
+		}
+		return resp, fmt.Errorf("%s %s: %w", req.Method, req.URL.Host, e.Err)
+	}
+	return resp, err
 }

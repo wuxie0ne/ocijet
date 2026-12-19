@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"ocijet/internal/atomicfile"
 	"ocijet/internal/config"
 )
 
@@ -66,15 +67,12 @@ func (h *HealthStore) Save() {
 	}
 	h.mu.RUnlock()
 
-	_ = os.MkdirAll(filepath.Dir(h.path), 0o755)
+	_ = os.MkdirAll(filepath.Dir(h.path), 0o700)
 	raw, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := h.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-		_ = os.Rename(tmp, h.path)
-	}
+	_ = atomicfile.WriteBytes(h.path, raw)
 }
 
 // SortMirrors orders mirrors: healthy (fastest RTT first) -> unknown (Priority desc) -> recently failed (Priority desc).

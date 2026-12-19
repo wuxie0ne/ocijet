@@ -4,12 +4,15 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ocijet/internal/digest"
 )
 
 func TestParseInterspersedFlags(t *testing.T) {
@@ -39,13 +42,15 @@ func TestPullRejectsNonLinuxPlatform(t *testing.T) {
 
 func TestPullRejectsNonLinuxSinglePlatformImage(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	cfg := `{"os":"windows","architecture":"amd64"}`
+	dg := digest.Sum([]byte(cfg))
 	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/app/manifests/latest":
 			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-			_, _ = io.WriteString(w, `{"schemaVersion":2,"config":{"digest":"sha256:config"},"layers":[{"digest":"sha256:layer"}]}`)
-		case "/v2/app/blobs/sha256:config":
-			_, _ = io.WriteString(w, `{"os":"windows","architecture":"amd64"}`)
+			_, _ = fmt.Fprintf(w, `{"schemaVersion":2,"config":{"digest":%q,"size":%d},"layers":[]}`, dg, len(cfg))
+		case "/v2/app/blobs/" + dg:
+			_, _ = io.WriteString(w, cfg)
 		default:
 			t.Errorf("unexpected registry request %s", r.URL.Path)
 			http.NotFound(w, r)

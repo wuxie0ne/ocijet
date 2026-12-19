@@ -18,7 +18,7 @@ func TestParse(t *testing.T) {
 		{"ghcr.io/owner/app:v1.2", "ghcr.io", "owner/app", "v1.2", "", "ghcr.io/owner/app:v1.2"},
 		{"registry.k8s.io/pause:3.9", "registry.k8s.io", "pause", "3.9", "", "registry.k8s.io/pause:3.9"},
 		{"localhost:5000/my/app:dev", "localhost:5000", "my/app", "dev", "", "localhost:5000/my/app:dev"},
-		{"alpine@sha256:0123456789abcdef0123456789abcdef", "docker.io", "library/alpine", "", "sha256:0123456789abcdef0123456789abcdef", ""},
+		{"alpine@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "docker.io", "library/alpine", "", "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ""},
 	}
 
 	for _, tc := range cases {
@@ -32,6 +32,14 @@ func TestParse(t *testing.T) {
 		}
 		if got.RepoTag() != tc.repoTag {
 			t.Fatalf("Parse(%q).RepoTag() = %q, want %q", tc.in, got.RepoTag(), tc.repoTag)
+		}
+	}
+}
+
+func TestRejectMalformedReference(t *testing.T) {
+	for _, input := range []string{"", "nginx@sha256:abcd", "nginx@sha256:zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "https://example.org/a", "nginx:", "demo/../admin", "a#b", "a%2fb", "repo/", "repo:'bad'"} {
+		if _, err := Parse(input); err == nil {
+			t.Errorf("accepted %q", input)
 		}
 	}
 }

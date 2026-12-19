@@ -3,9 +3,13 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -15,6 +19,8 @@ type Config struct {
 	CacheMaxGB       int64          `json:"cache_max_gb"`
 	ChunkSizeMB      int            `json:"chunk_size_mb"`
 	MaxBulkChunks    int            `json:"max_bulk_chunks"`
+	Jobs             int            `json:"jobs"`
+	MaxConnections   int            `json:"max_connections"`
 	WorkersPerMirror int            `json:"workers_per_mirror"`
 	ReplaceMirrors   bool           `json:"replace_mirrors"`
 	CFRoute          CFRouteConfig  `json:"cf_route"`
@@ -57,7 +63,7 @@ func DefaultConfig() *Config {
 	home, _ := os.UserHomeDir()
 	cacheDir := filepath.Join(home, ".cache", "ocijet")
 	if home == "" {
-		cacheDir = filepath.Join(os.TempDir(), "ocijet-cache")
+		cacheDir = filepath.Join(os.TempDir(), "ocijet-"+strconv.Itoa(os.Getuid()))
 	}
 
 	return &Config{
@@ -65,7 +71,7 @@ func DefaultConfig() *Config {
 		CacheMaxGB:       10,
 		ChunkSizeMB:      2,
 		MaxBulkChunks:    4,
-		WorkersPerMirror: 2,
+		WorkersPerMirror: 2, Jobs: 3, MaxConnections: 8,
 		CFRoute: CFRouteConfig{
 			Enabled:          true,
 			SampleCount:      40,
@@ -220,45 +226,65 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	var userCfg Config
-	if err := json.Unmarshal(raw, &userCfg); err != nil {
+	defaults := cfg.Mirrors
+	cfg.Mirrors = nil
+	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, err
 	}
-
-	if userCfg.CacheDir != "" {
-		cfg.CacheDir = expandHome(userCfg.CacheDir)
+	if !cfg.ReplaceMirrors {
+		cfg.Mirrors = append(cfg.Mirrors, defaults...)
 	}
-	if userCfg.CacheMaxGB > 0 {
-		cfg.CacheMaxGB = userCfg.CacheMaxGB
+	cfg.CacheDir = expandHome(cfg.CacheDir)
+	if cfg.CacheDir == "" || cfg.CacheMaxGB < 1 || cfg.CacheMaxGB > 1<<30 {
+		return nil, fmt.Errorf("invalid cache_dir or cache_max_gb")
 	}
-	if userCfg.ChunkSizeMB > 0 {
-		cfg.ChunkSizeMB = userCfg.ChunkSizeMB
+	if cfg.ChunkSizeMB < 1 || cfg.ChunkSizeMB > 32 || cfg.MaxBulkChunks < 1 || cfg.MaxBulkChunks > 64 {
+		return nil, fmt.Errorf("chunk_size_mb must be 1..32 and max_bulk_chunks 1..64")
 	}
-	if userCfg.MaxBulkChunks > 0 {
-		cfg.MaxBulkChunks = userCfg.MaxBulkChunks
+	if cfg.Jobs < 1 || cfg.Jobs > 32 || cfg.WorkersPerMirror < 1 || cfg.WorkersPerMirror > 32 || cfg.MaxConnections < 1 || cfg.MaxConnections > 64 {
+		return nil, fmt.Errorf("jobs and workers_per_mirror must be 1..32, max_connections 1..64")
 	}
-	if userCfg.WorkersPerMirror > 0 {
-		cfg.WorkersPerMirror = userCfg.WorkersPerMirror
+	if cfg.CFRoute.SampleCount > 4096 || cfg.CFRoute.ProbeConcurrency > 256 || cfg.CFRoute.TopK > 256 {
+		return nil, fmt.Errorf("invalid Cloudflare probe settings: sample_count, probe_concurrency or top_k too large")
 	}
-
-	// Merge CFRoute overrides if present in raw JSON
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &rawMap); err == nil {
-		if cfRaw, ok := rawMap["cf_route"]; ok {
-			_ = json.Unmarshal(cfRaw, &cfg.CFRoute)
+	for i := range cfg.Mirrors {
+		m := &cfg.Mirrors[i]
+		u, err := MirrorURL(m.URL)
+		if err != nil {
+			return nil, fmt.Errorf("mirrors[%d]: %w", i, err)
+		}
+		m.URL = u
+		if m.Name == "" {
+			m.Name = m.URL
 		}
 	}
-
-	if len(userCfg.Mirrors) > 0 {
-		if userCfg.ReplaceMirrors {
-			cfg.Mirrors = userCfg.Mirrors
-		} else {
-			// Prepend user mirrors so they get higher tie-break priority
-			cfg.Mirrors = append(userCfg.Mirrors, cfg.Mirrors...)
-		}
-	}
-
 	return cfg, nil
+}
+
+// MirrorURL rejects embedded credentials and query strings before URLs reach logs or caches.
+func MirrorURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("expected a mirror URL with http(s) and no credentials, query or fragment")
+	}
+	u.Host = strings.ToLower(u.Host)
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// DirectMirror addresses only the original registry. Docker Hub uses a separate API endpoint.
+func DirectMirror(reg string) MirrorConfig {
+	if reg == "docker.io" {
+		reg = "registry-1.docker.io"
+	}
+	host := reg
+	scheme := "https://"
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if host == "localhost" || net.ParseIP(strings.Trim(host, "[]")).IsLoopback() {
+		scheme = "http://"
+	}
+	return MirrorConfig{Name: reg, URL: scheme + reg, Priority: 10}
 }
 
 // MirrorsForRegistry returns enabled mirrors serving the given registry, sorted by Priority desc.
@@ -269,7 +295,7 @@ func (c *Config) MirrorsForRegistry(reg string) []MirrorConfig {
 	seen := make(map[string]bool)
 
 	for _, m := range c.Mirrors {
-		if !m.IsEnabled() || m.URL == "" {
+		if m.URL == "" {
 			continue
 		}
 		matched := false
@@ -287,21 +313,15 @@ func (c *Config) MirrorsForRegistry(reg string) []MirrorConfig {
 			continue
 		}
 		seen[key] = true
+		if !m.IsEnabled() {
+			continue
+		}
 		m.URL = key
 		out = append(out, m)
 	}
 
-	if len(out) == 0 && reg != "" {
-		scheme := "https://"
-		if strings.HasPrefix(reg, "localhost") || strings.HasPrefix(reg, "127.0.0.1") {
-			scheme = "http://"
-		}
-		out = append(out, MirrorConfig{
-			Name:       reg,
-			URL:        scheme + reg,
-			Registries: []string{reg},
-			Priority:   10,
-		})
+	if len(seen) == 0 && reg != "" {
+		out = append(out, DirectMirror(reg))
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
